@@ -36,6 +36,10 @@ public class ZstdDecompressCtx extends AutoCloseBase {
             free(nativePtr);
             nativePtr = 0;
         }
+        if (decompression_dict != null) {
+            decompression_dict.releaseSharedLock();
+            decompression_dict = null;
+        }
     }
 
     /**
@@ -55,19 +59,22 @@ public class ZstdDecompressCtx extends AutoCloseBase {
      *
      * @param dict the dictionary or `null` to remove loaded dictionary
      */
-    public ZstdDecompressCtx loadDict(ZstdDictDecompress dict) {
+    public synchronized ZstdDecompressCtx loadDict(ZstdDictDecompress dict) {
         ensureOpen();
         acquireSharedLock();
-        dict.acquireSharedLock();
         try {
+            dict.acquireSharedLock();
             long result = loadDDictFast0(nativePtr, dict);
             if (Zstd.isError(result)) {
+                dict.releaseSharedLock();
                 throw new ZstdException(result);
+            }
+            if (decompression_dict != null) {
+                decompression_dict.releaseSharedLock();
             }
             // keep a reference to the dictionary so it's not garbage collected
             decompression_dict = dict;
         } finally {
-            dict.releaseSharedLock();
             releaseSharedLock();
         }
         return this;
@@ -79,7 +86,7 @@ public class ZstdDecompressCtx extends AutoCloseBase {
      *
      * @param dict the dictionary or `null` to remove loaded dictionary
      */
-    public ZstdDecompressCtx loadDict(byte[] dict) {
+    public synchronized ZstdDecompressCtx loadDict(byte[] dict) {
         ensureOpen();
         acquireSharedLock();
         try {
@@ -87,7 +94,10 @@ public class ZstdDecompressCtx extends AutoCloseBase {
             if (Zstd.isError(result)) {
                 throw new ZstdException(result);
             }
-            decompression_dict = null;
+            if (decompression_dict != null) {
+                decompression_dict.releaseSharedLock();
+                decompression_dict = null;
+            }
         } finally {
             releaseSharedLock();
         }
@@ -99,13 +109,17 @@ public class ZstdDecompressCtx extends AutoCloseBase {
      * Clear all state and parameters from the decompression context. This leaves the object in a
      * state identical to a newly created decompression context.
      */
-    public void reset() {
+    public synchronized void reset() {
         ensureOpen();
         acquireSharedLock();
         try {
             long result = reset0(nativePtr);
             if (Zstd.isError(result)) {
                 throw new ZstdException(result);
+            }
+            if (decompression_dict != null) {
+                decompression_dict.releaseSharedLock();
+                decompression_dict = null;
             }
         } finally {
             releaseSharedLock();
