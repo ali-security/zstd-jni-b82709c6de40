@@ -993,6 +993,70 @@ class ZstdDictSpec extends AnyFlatSpec {
     raceDuringFlushBuffer(true)
   }
 
+  // Calls setDict from another thread while the stream is compressing (or closing)
+  // and checks that it waits for the stream operation instead of racing with it.
+  def raceSetDictDuringFlushBuffer(closing: Boolean, call: ZstdDirectBufferCompressingStreamNoFinalizer => Any): Unit = {
+    val data   = input.slice(0, 1024 * 1024)
+    val source = ByteBuffer.allocateDirect(data.length)
+    source.put(data)
+    source.flip()
+    val sink = ByteBuffer.allocateDirect(Zstd.compressBound(data.length).toInt)
+    var armed = !closing
+    var raced = false
+    var blocked: BlockedCall = null
+    val zos = new ZstdDirectBufferCompressingStreamNoFinalizer(ByteBuffer.allocateDirect(16), 1) {
+      override protected def flushBuffer(toFlush: ByteBuffer): ByteBuffer = {
+        if (armed && !raced) {
+          raced = true
+          blocked = new BlockedCall(() => call(this))
+        }
+        toFlush.flip()
+        sink.put(toFlush)
+        toFlush.clear()
+        toFlush
+      }
+    }
+    zos.compress(source)
+    if (closing) {
+      armed = true
+      zos.close()
+      assert(blocked != null)
+      // the dictionary is only set once the stream has been closed
+      blocked.join()
+    } else {
+      assert(blocked != null)
+      // the dictionary is only set once the compression is done, by then the stream is initialized
+      val e = intercept[IllegalStateException] {
+        blocked.join()
+      }
+      assert(e.getMessage == "Change of parameter on initialized stream")
+      zos.close()
+    }
+    sink.flip()
+    val compressed = new Array[Byte](sink.remaining)
+    sink.get(compressed)
+    // the frame was not compressed with the dictionary
+    assert(Zstd.getDictIdFromFrame(compressed) == 0)
+    assert(data.toSeq == Zstd.decompress(compressed, data.length).toSeq)
+  }
+
+  it should "not load a byte[] dictionary while compressing" in {
+    val dict = train(false, 512)
+    raceSetDictDuringFlushBuffer(false, zos => zos.setDict(dict))
+  }
+
+  it should "not load a ZstdDictCompress while compressing" in {
+    val cdict = new ZstdDictCompress(train(false, 512), 1)
+    raceSetDictDuringFlushBuffer(false, zos => zos.setDict(cdict))
+    // the refused dictionary was not retained by the stream
+    cdict.close
+  }
+
+  it should "not load a dictionary while closing" in {
+    val dict = train(false, 512)
+    raceSetDictDuringFlushBuffer(true, zos => zos.setDict(dict))
+  }
+
   val trainSampleSize = 1024
   val trainSamplesCount = 512
 
