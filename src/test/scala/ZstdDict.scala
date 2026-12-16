@@ -1061,4 +1061,23 @@ class ZstdDictSpec extends AnyFlatSpec {
       assert(Zstd.isError(heapDictResult))
     }
   }
+
+  "ZstdDictCompress/ZstdDictDecompress" should "reject empty direct dictionary buffers" in {
+    for (byReference <- List(false, true)) {
+      val empty = ByteBuffer.allocateDirect(16)
+      empty.position(16)
+      intercept[IllegalArgumentException] {
+        new ZstdDictCompress(empty, 3, byReference)
+      }
+      intercept[IllegalArgumentException] {
+        new ZstdDictDecompress(empty, byReference)
+      }
+      intercept[IllegalArgumentException] {
+        new ZstdDictCompress(ByteBuffer.allocateDirect(0), 3, byReference)
+      }
+      intercept[IllegalArgumentException] {
+        new ZstdDictDecompress(ByteBuffer.allocateDirect(0), byReference)
+      }
+    }
+  }
 }
