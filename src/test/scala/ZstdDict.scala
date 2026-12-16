@@ -466,4 +466,243 @@ class ZstdDictSpec extends AnyFlatSpec {
     ddict.close
     assert(input.toSeq == decompressed.toSeq)
   }
+
+  "ZstdInputStreamNoFinalizer" should "refuse to configure a closed stream" in {
+    val dict  = train(false, 512)
+    val ddict = new ZstdDictDecompress(dict)
+    val zis   = new ZstdInputStreamNoFinalizer(new ByteArrayInputStream(Array[Byte]()))
+    zis.setDict(ddict)
+    zis.close
+    // the native stream has been freed, none of these may reach it
+    val setters: List[(String, () => Any)] = List(
+      "setDict(byte[])"             -> (() => zis.setDict(dict)),
+      "setDict(ZstdDictDecompress)" -> (() => zis.setDict(ddict)),
+      "setLongMax"                  -> (() => zis.setLongMax(20)),
+      "setRefMultipleDDicts"        -> (() => zis.setRefMultipleDDicts(true))
+    )
+    for ((name, setter) <- setters) {
+      val e = intercept[IOException] {
+        setter()
+      }
+      assert(e.getMessage == "Stream closed", s"$name on a closed stream")
+    }
+    // closing the stream released the dict and the refused setDict did not acquire it again
+    ddict.close
+  }
+
+  "ZstdOutputStreamNoFinalizer" should "refuse to configure a closed stream" in {
+    val dict  = train(false, 512)
+    val cdict = new ZstdDictCompress(dict, 1)
+    val zos   = new ZstdOutputStreamNoFinalizer(new ByteArrayOutputStream(), 1)
+    zos.setCloseFrameOnFlush(true)
+    zos.setDict(cdict)
+    zos.write(input, 0, 1024)
+    // flushing closes the frame, so after close() only the closed-stream check
+    // stands between the setters and the freed native stream
+    zos.flush
+    zos.close
+    val setters: List[(String, () => Any)] = List(
+      "setChecksum"               -> (() => zos.setChecksum(true)),
+      "setLevel"                  -> (() => zos.setLevel(3)),
+      "setLong"                   -> (() => zos.setLong(20)),
+      "setWorkers"                -> (() => zos.setWorkers(0)),
+      "setOverlapLog"             -> (() => zos.setOverlapLog(0)),
+      "setJobSize"                -> (() => zos.setJobSize(0)),
+      "setTargetLength"           -> (() => zos.setTargetLength(0)),
+      "setMinMatch"               -> (() => zos.setMinMatch(4)),
+      "setSearchLog"              -> (() => zos.setSearchLog(1)),
+      "setChainLog"               -> (() => zos.setChainLog(10)),
+      "setHashLog"                -> (() => zos.setHashLog(10)),
+      "setWindowLog"              -> (() => zos.setWindowLog(20)),
+      "setStrategy"               -> (() => zos.setStrategy(1)),
+      "setDict(byte[])"           -> (() => zos.setDict(dict)),
+      "setDict(ZstdDictCompress)" -> (() => zos.setDict(cdict))
+    )
+    for ((name, setter) <- setters) {
+      val e = intercept[IOException] {
+        setter()
+      }
+      assert(e.getMessage == "StreamClosed", s"$name on a closed stream")
+    }
+    // closing the stream released the dict and the refused setDict did not acquire it again
+    cdict.close
+  }
+
+  def refuseToConfigureClosedBufferStream(zis: BaseZstdBufferDecompressingStreamNoFinalizer): Unit = {
+    val dict  = train(false, 512)
+    val ddict = new ZstdDictDecompress(dict)
+    zis.setDict(ddict)
+    zis.close
+    // a closed stream has nothing left to read
+    assert(!zis.hasRemaining)
+    // the native stream has been freed, none of these may reach it
+    val setters: List[(String, () => Any)] = List(
+      "setDict(byte[])"             -> (() => zis.setDict(dict)),
+      "setDict(ZstdDictDecompress)" -> (() => zis.setDict(ddict)),
+      "setLongMax"                  -> (() => zis.setLongMax(20))
+    )
+    for ((name, setter) <- setters) {
+      val e = intercept[IOException] {
+        setter()
+      }
+      assert(e.getMessage == "Stream closed", s"$name on a closed stream")
+    }
+    // closing the stream released the dict and the refused setDict did not acquire it again
+    ddict.close
+  }
+
+  "ZstdDirectBufferDecompressingStreamNoFinalizer" should "refuse to configure a closed stream" in {
+    refuseToConfigureClosedBufferStream(new ZstdDirectBufferDecompressingStreamNoFinalizer(ByteBuffer.allocateDirect(0)))
+  }
+
+  "ZstdBufferDecompressingStreamNoFinalizer" should "refuse to configure a closed stream" in {
+    refuseToConfigureClosedBufferStream(new ZstdBufferDecompressingStreamNoFinalizer(ByteBuffer.allocate(0)))
+  }
+
+  // Starts `call` on another thread and checks that it waits for the
+  // stream operation the current thread is in the middle of.
+  class BlockedCall(call: () => Any) {
+    @volatile var failure: Throwable = null
+    val thread = new Thread(new Runnable {
+      override def run(): Unit = {
+        try {
+          call()
+        } catch {
+          case e: Throwable => failure = e
+        }
+      }
+    })
+    thread.start()
+    val deadline = System.nanoTime() + 10L * 1000 * 1000 * 1000
+    while (thread.getState != Thread.State.BLOCKED && thread.getState != Thread.State.TERMINATED && System.nanoTime() < deadline) {
+      Thread.sleep(1)
+    }
+    assert(thread.getState == Thread.State.BLOCKED)
+
+    def join(): Unit = {
+      thread.join(10000)
+      assert(!thread.isAlive)
+      if (failure != null) throw failure
+    }
+  }
+
+  def raceDuringRefill(direct: Boolean, closing: Boolean, call: BaseZstdBufferDecompressingStreamNoFinalizer => Any): Unit = {
+    val data       = input.slice(0, 64 * 1024)
+    val compressed = Zstd.compress(data)
+    val source     = if (direct) ByteBuffer.allocateDirect(compressed.length) else ByteBuffer.allocate(compressed.length)
+    source.put(compressed)
+    source.flip()
+    var raced = false
+    var blocked: BlockedCall = null
+    val zis: BaseZstdBufferDecompressingStreamNoFinalizer = if (direct) {
+      new ZstdDirectBufferDecompressingStreamNoFinalizer(source) {
+        override protected def refill(toRefill: ByteBuffer): ByteBuffer = {
+          if (!raced) {
+            raced = true
+            blocked = new BlockedCall(() => call(this))
+          }
+          toRefill
+        }
+      }
+    } else {
+      new ZstdBufferDecompressingStreamNoFinalizer(source) {
+        override protected def refill(toRefill: ByteBuffer): ByteBuffer = {
+          if (!raced) {
+            raced = true
+            blocked = new BlockedCall(() => call(this))
+          }
+          toRefill
+        }
+      }
+    }
+    val target = if (direct) ByteBuffer.allocateDirect(data.length) else ByteBuffer.allocate(data.length)
+    while (!raced && zis.hasRemaining) {
+      zis.read(target)
+    }
+    assert(blocked != null)
+    blocked.join()
+    if (closing) {
+      assert(!zis.hasRemaining)
+      intercept[IOException] {
+        zis.read(target)
+      }
+    } else {
+      while (zis.hasRemaining) {
+        zis.read(target)
+      }
+      zis.close
+    }
+    target.flip()
+    val output = new Array[Byte](target.remaining)
+    target.get(output)
+    assert(data.toSeq == output.toSeq)
+  }
+
+  for (direct <- List(true, false)) {
+    val kind = if (direct) "ZstdDirectBufferDecompressingStreamNoFinalizer" else "ZstdBufferDecompressingStreamNoFinalizer"
+
+    kind should "not close the stream while a read is in progress" in {
+      raceDuringRefill(direct, true, zis => zis.close)
+    }
+
+    kind should "not change the long window while a read is in progress" in {
+      raceDuringRefill(direct, false, zis => zis.setLongMax(20))
+    }
+
+    kind should "not load a byte[] dictionary while a read is in progress" in {
+      val dict = train(false, 512)
+      raceDuringRefill(direct, false, zis => zis.setDict(dict))
+    }
+
+    kind should "not load a ZstdDictDecompress while a read is in progress" in {
+      val ddict = new ZstdDictDecompress(train(false, 512))
+      raceDuringRefill(direct, false, zis => zis.setDict(ddict))
+      ddict.close
+    }
+  }
+
+  def raceDuringFlushBuffer(duringFlush: Boolean): Unit = {
+    val data   = input.slice(0, 1024 * 1024)
+    val source = ByteBuffer.allocateDirect(data.length)
+    source.put(data)
+    source.flip()
+    val sink = ByteBuffer.allocateDirect(Zstd.compressBound(data.length).toInt)
+    var armed = !duringFlush
+    var raced = false
+    var blocked: BlockedCall = null
+    val zos = new ZstdDirectBufferCompressingStreamNoFinalizer(ByteBuffer.allocateDirect(16), 1) {
+      override protected def flushBuffer(toFlush: ByteBuffer): ByteBuffer = {
+        if (armed && !raced) {
+          raced = true
+          blocked = new BlockedCall(() => this.close())
+        }
+        toFlush.flip()
+        sink.put(toFlush)
+        toFlush.clear()
+        toFlush
+      }
+    }
+    zos.compress(source)
+    if (duringFlush) {
+      armed = true
+      zos.flush()
+    }
+    assert(blocked != null)
+    blocked.join()
+    intercept[IOException] {
+      zos.flush()
+    }
+    sink.flip()
+    val compressed = new Array[Byte](sink.remaining)
+    sink.get(compressed)
+    assert(data.toSeq == Zstd.decompress(compressed, data.length).toSeq)
+  }
+
+  "ZstdDirectBufferCompressingStreamNoFinalizer" should "not close the stream while compressing" in {
+    raceDuringFlushBuffer(false)
+  }
+
+  it should "not close the stream while flushing" in {
+    raceDuringFlushBuffer(true)
+  }
 }
