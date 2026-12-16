@@ -1144,4 +1144,172 @@ class ZstdDictSpec extends AnyFlatSpec {
       }
     }
   }
+
+  // Keeps calling `op` on another thread, closes the context while `op` is inside the native
+  // call `nativeMethod`, and checks that close() waits for that call and then frees the context,
+  // instead of failing with "Attempt to close while in use" and leaving the native context and
+  // the dictionary it references allocated.
+  def closeDuringNativeCall(ctx: Closeable, nativeMethod: String, closedMessage: String)(op: () => Unit): Unit = {
+    val failure = new java.util.concurrent.atomic.AtomicReference[Throwable]()
+    val calls   = new java.util.concurrent.atomic.AtomicInteger()
+    val worker  = new Thread(new Runnable {
+      override def run(): Unit = {
+        try {
+          while (calls.get < 100000) {
+            op()
+            calls.incrementAndGet()
+            // leave the context alone for a moment between two calls
+            Thread.sleep(1)
+          }
+        } catch {
+          case e: Throwable => failure.set(e)
+        }
+      }
+    })
+    worker.start()
+    val deadline = System.nanoTime() + 60L * 1000 * 1000 * 1000
+    while (worker.isAlive && System.nanoTime() < deadline &&
+           !worker.getStackTrace.exists(_.getMethodName == nativeMethod)) {}
+    assert(worker.isAlive, s"$nativeMethod was not reached: ${failure.get}")
+    ctx.close()
+    worker.join(60000)
+    assert(!worker.isAlive)
+    // the call in progress completed, the next one found the context closed
+    val e = failure.get
+    assert(e.isInstanceOf[IllegalStateException], s"unexpected failure $e")
+    assert(e.getMessage == closedMessage)
+    assert(calls.get > 0)
+    // closing a closed context does nothing
+    ctx.close()
+  }
+
+  "ZstdCompressCtx" should "wait for a compression in progress on another thread when closed" in {
+    val dict  = train(false, 512)
+    val cdict = new ZstdDictCompress(dict, 1)
+    val cctx  = new ZstdCompressCtx()
+    cctx.loadDict(cdict)
+    val dst  = new Array[Byte](Zstd.compressBound(input.length.toLong).toInt)
+    val size = new java.util.concurrent.atomic.AtomicInteger()
+    closeDuringNativeCall(cctx, "compressByteArray0", "Compression context is closed") { () =>
+      size.set(cctx.compressByteArray(dst, 0, dst.length, input, 0, input.length))
+    }
+    assert(cctx.getNativePtr == 0)
+    // closing the context released the dictionary
+    cdict.close()
+    // the compression that was in progress produced a complete frame
+    val compressed = java.util.Arrays.copyOfRange(dst, 0, size.get)
+    assert(Zstd.getDictIdFromFrame(compressed) == Zstd.getDictIdFromDict(dict))
+    assert(input.toSeq == Zstd.decompress(compressed, dict, input.length).toSeq)
+  }
+
+  "ZstdDecompressCtx" should "wait for a decompression in progress on another thread when closed" in {
+    val dict       = train(false, 512)
+    val ddict      = new ZstdDictDecompress(dict)
+    val compressed = Zstd.compressUsingDict(input, dict, 1)
+    val dctx       = new ZstdDecompressCtx()
+    dctx.loadDict(ddict)
+    val output = new Array[Byte](input.length)
+    closeDuringNativeCall(dctx, "decompressByteArray0", "Decompression context is closed") { () =>
+      assert(dctx.decompressByteArray(output, 0, output.length, compressed, 0, compressed.length) == input.length)
+    }
+    // closing the context released the dictionary
+    ddict.close()
+    assert(input.toSeq == output.toSeq)
+  }
+
+  // Holding the lock of a context stands for an operation in progress on another thread:
+  // every call has to wait for it, so none can run concurrently with close() freeing the
+  // native context.
+  def waitForContextLock(ctx: AnyRef, calls: List[(String, () => Any)]): Unit = {
+    for ((name, call) <- calls) {
+      withClue(s"$name: ") {
+        var blocked: BlockedCall = null
+        ctx.synchronized {
+          blocked = new BlockedCall(call)
+        }
+        blocked.join()
+      }
+    }
+  }
+
+  "ZstdCompressCtx" should "not run an operation concurrently with another one or with close()" in {
+    val dict      = train(false, 512)
+    val cdict     = new ZstdDictCompress(dict, 1)
+    val cctx      = new ZstdCompressCtx()
+    val dst       = new Array[Byte](Zstd.compressBound(input.length.toLong).toInt)
+    val directSrc = ByteBuffer.allocateDirect(input.length)
+    directSrc.put(input)
+    directSrc.flip()
+    val directDst = ByteBuffer.allocateDirect(dst.length)
+    waitForContextLock(cctx, List(
+      "setLevel"                       -> (() => cctx.setLevel(1)),
+      "setMagicless"                   -> (() => cctx.setMagicless(false)),
+      "setChecksum"                    -> (() => cctx.setChecksum(true)),
+      "setWorkers"                     -> (() => cctx.setWorkers(0)),
+      "setOverlapLog"                  -> (() => cctx.setOverlapLog(0)),
+      "setJobSize"                     -> (() => cctx.setJobSize(0)),
+      "setTargetLength"                -> (() => cctx.setTargetLength(0)),
+      "setMinMatch"                    -> (() => cctx.setMinMatch(4)),
+      "setSearchLog"                   -> (() => cctx.setSearchLog(1)),
+      "setChainLog"                    -> (() => cctx.setChainLog(10)),
+      "setHashLog"                     -> (() => cctx.setHashLog(10)),
+      "setWindowLog"                   -> (() => cctx.setWindowLog(20)),
+      "setStrategy"                    -> (() => cctx.setStrategy(1)),
+      "setContentSize"                 -> (() => cctx.setContentSize(true)),
+      "setDictID"                      -> (() => cctx.setDictID(true)),
+      "setLong"                        -> (() => cctx.setLong(0)),
+      "registerSequenceProducer"       -> (() => cctx.registerSequenceProducer(null)),
+      "setSequenceProducerFallback"    -> (() => cctx.setSequenceProducerFallback(false)),
+      "setSearchForExternalRepcodes"   -> (() => cctx.setSearchForExternalRepcodes(Zstd.ParamSwitch.AUTO)),
+      "setValidateSequences"           -> (() => cctx.setValidateSequences(Zstd.ParamSwitch.AUTO)),
+      "setEnableLongDistanceMatching"  -> (() => cctx.setEnableLongDistanceMatching(Zstd.ParamSwitch.AUTO)),
+      "loadDict(byte[])"               -> (() => cctx.loadDict(dict)),
+      "loadDict(ZstdDictCompress)"     -> (() => cctx.loadDict(cdict)),
+      "getFrameProgression"            -> (() => cctx.getFrameProgression()),
+      "compressByteArray"              -> (() => assert(cctx.compressByteArray(dst, 0, dst.length, input, 0, input.length) > 0)),
+      "compressDirectByteBuffer"       -> (() => assert(cctx.compressDirectByteBuffer(directDst, 0, directDst.capacity, directSrc, 0, directSrc.limit) > 0)),
+      "compressDirectByteBufferStream" -> (() => cctx.compressDirectByteBufferStream(directDst, directSrc, EndDirective.END)),
+      "reset"                          -> (() => cctx.reset()),
+      "setPledgedSrcSize"              -> (() => cctx.setPledgedSrcSize(input.length)),
+      "close"                          -> (() => cctx.close())
+    ))
+    assert(cctx.getNativePtr == 0)
+    // reset released the dictionary
+    cdict.close()
+    val e = intercept[IllegalStateException] {
+      cctx.compress(input)
+    }
+    assert(e.getMessage == "Compression context is closed")
+  }
+
+  "ZstdDecompressCtx" should "not run an operation concurrently with another one or with close()" in {
+    val dict             = train(false, 512)
+    val ddict            = new ZstdDictDecompress(dict)
+    val compressed       = Zstd.compressUsingDict(input, dict, 1)
+    val directCompressed = ByteBuffer.allocateDirect(compressed.length)
+    directCompressed.put(compressed)
+    directCompressed.flip()
+    val output       = new Array[Byte](input.length)
+    val directOutput = ByteBuffer.allocateDirect(input.length)
+    val dctx         = new ZstdDecompressCtx()
+    waitForContextLock(dctx, List(
+      "setMagicless"                          -> (() => dctx.setMagicless(false)),
+      "loadDict(byte[])"                      -> (() => dctx.loadDict(dict)),
+      "loadDict(ZstdDictDecompress)"          -> (() => dctx.loadDict(ddict)),
+      "decompressByteArray"                   -> (() => assert(dctx.decompressByteArray(output, 0, output.length, compressed, 0, compressed.length) == input.length)),
+      "decompressDirectByteBuffer"            -> (() => assert(dctx.decompressDirectByteBuffer(directOutput, 0, directOutput.capacity, directCompressed, 0, directCompressed.limit) == input.length)),
+      "decompressByteArrayToDirectByteBuffer" -> (() => assert(dctx.decompressByteArrayToDirectByteBuffer(directOutput, 0, directOutput.capacity, compressed, 0, compressed.length) == input.length)),
+      "decompressDirectByteBufferToByteArray" -> (() => assert(dctx.decompressDirectByteBufferToByteArray(output, 0, output.length, directCompressed, 0, directCompressed.limit) == input.length)),
+      "decompressDirectByteBufferStream"      -> (() => dctx.decompressDirectByteBufferStream(directOutput, directCompressed)),
+      "reset"                                 -> (() => dctx.reset()),
+      "close"                                 -> (() => dctx.close())
+    ))
+    // reset released the dictionary
+    ddict.close()
+    assert(input.toSeq == output.toSeq)
+    val e = intercept[IllegalStateException] {
+      dctx.decompress(compressed, input.length)
+    }
+    assert(e.getMessage == "Decompression context is closed")
+  }
 }
